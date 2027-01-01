@@ -2257,26 +2257,68 @@ class ReaderActivity : AppCompatActivity() {
         // trenutku kad je najpotrebnije (odmah posle vracanja sa tog ekrana).
         lifecycleScope.launch {
             val tts = PlaybackController.ttsManager ?: return@launch
+            // Uvek pročitaj svežu kopiju dokumenta iz baze (za slučaj da je glas/motor
+            // upravo promenjen u Podešavanjima dokumenta ili vraćen na zadano).
+            if (documentId > 0L) {
+                val freshDoc = withContext(Dispatchers.IO) { db.documentDao().getById(documentId) }
+                if (freshDoc != null) {
+                    doc = freshDoc
+                    if (PlaybackController.currentDocument?.id == documentId) {
+                        PlaybackController.currentDocument = freshDoc
+                    }
+                }
+            }
+            val currentDoc = doc
+            val desiredVoiceName = currentDoc?.voiceName ?: settings.globalVoiceName
+            val desiredVoiceEngine = currentDoc?.voiceEngine ?: settings.globalVoiceEngine
             val combined = resolveCombinedVoiceConfig(
                 documentId,
-                doc?.voiceName ?: settings.globalVoiceName,
-                doc?.voiceEngine ?: settings.globalVoiceEngine
+                desiredVoiceName,
+                desiredVoiceEngine
             )
-            if (combined != null) {
-                tts.setCombinedVoices(combined.voices, combined.sentencesPerVoice)
-            } else {
-                // Postavi eksplicitno redovan glas PRE gasenja kombinacije (isti redosled kao
-                // pri prvom otvaranju dokumenta u PlaybackController) - sigurnosna mreza uz
-                // TtsManager-ovo unutrasnje pracenje regularVoiceName.
-                val voiceName = doc?.voiceName ?: settings.globalVoiceName
-                if (voiceName != null) tts.setVoiceByName(voiceName)
-                tts.setCombinedVoices(emptyList(), 1)
+            val rate = effectiveRate(currentDoc)
+            val pitch = effectivePitch(currentDoc)
+            val volume = effectiveVolume(currentDoc) / 100f
+
+            val applyVoiceAndParams: () -> Unit = {
+                if (combined != null) {
+                    tts.setCombinedVoices(combined.voices, combined.sentencesPerVoice)
+                } else {
+                    // Postavi eksplicitno redovan glas PRE gasenja kombinacije (isti redosled kao
+                    // pri prvom otvaranju dokumenta u PlaybackController) - sigurnosna mreza uz
+                    // TtsManager-ovo unutrasnje pracenje regularVoiceName.
+                    if (desiredVoiceName != null) tts.setVoiceByName(desiredVoiceName)
+                    tts.setCombinedVoices(emptyList(), 1)
+                }
+                // Isto - ako je Brzina/Visina/Jačina promenjena u Opštim podešavanjima dok je ovaj
+                // dokument bio otvoren (nije imao svoju posebnu vrednost), primeni odmah.
+                tts.setSpeechRate(rate)
+                tts.setPitch(pitch)
+                tts.setVolume(volume)
             }
-            // Isto - ako je Brzina/Visina/Jačina promenjena u Opštim podešavanjima dok je ovaj
-            // dokument bio otvoren (nije imao svoju posebnu vrednost), primeni odmah.
-            tts.setSpeechRate(effectiveRate(doc))
-            tts.setPitch(effectivePitch(doc))
-            tts.setVolume(effectiveVolume(doc) / 100f)
+
+            // Ako je promenjen sam TTS motor (npr. AlfaNum -> Naši glasovi), setVoiceByName()
+            // sam ne može da pronađe glas u starom motoru — mora da se prebaci motor odmah!
+            val needsEngineSwitch = currentDoc?.format != "audio" &&
+                desiredVoiceEngine != null &&
+                desiredVoiceEngine != tts.currentEnginePackage
+
+            if (needsEngineSwitch) {
+                val wasSpeaking = tts.isSpeaking
+                ttsReady = false
+                tts.switchEngine(desiredVoiceEngine, desiredVoiceName, rate) {
+                    runOnUiThread {
+                        applyVoiceAndParams()
+                        ttsReady = true
+                        if (wasSpeaking || pendingPlayAfterReady) {
+                            pendingPlayAfterReady = false
+                            togglePlayPause(manual = false)
+                        }
+                    }
+                }
+            } else {
+                applyVoiceAndParams()
+            }
         }
 
         PlaybackController.uiPositionListener = { offset ->
