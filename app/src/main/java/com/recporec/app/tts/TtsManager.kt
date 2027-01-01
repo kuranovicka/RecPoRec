@@ -38,6 +38,7 @@ class TtsManager(private val appContext: Context) {
 
     private var tts: TextToSpeech? = null
     private var ready = false
+    private var reconnecting = false
     var currentEnginePackage: String? = null
         private set
 
@@ -610,7 +611,23 @@ class TtsManager(private val appContext: Context) {
         val params = android.os.Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume)
         }
-        speaker?.speak(pronunciationDictionary.apply(chunk), TextToSpeech.QUEUE_FLUSH, params, UUID.randomUUID().toString())
+        val result = speaker?.speak(
+            pronunciationDictionary.apply(chunk),
+            TextToSpeech.QUEUE_FLUSH,
+            params,
+            UUID.randomUUID().toString()
+        ) ?: TextToSpeech.ERROR
+        if (result == TextToSpeech.ERROR && !reconnecting) {
+            reconnecting = true
+            switchEngine(currentEnginePackage, regularVoiceName, lastSpeechRate) {
+                reconnecting = false
+                if (isSpeaking) {
+                    setPitch(lastPitch)
+                    activeInstance = tts
+                    speakCurrentChunk()
+                }
+            }
+        }
     }
 
     fun shutdown() {
