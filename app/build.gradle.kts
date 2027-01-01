@@ -16,8 +16,8 @@ android {
         applicationId = "com.recporec.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = ciRunNumber ?: 1
-        versionName = "0.1.${ciRunNumber ?: 0}"
+        versionCode = maxOf(ciRunNumber ?: 481, 481)
+        versionName = "13.1"
     }
 
     signingConfigs {
