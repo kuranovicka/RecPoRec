@@ -366,7 +366,21 @@ class TtsManager(private val appContext: Context) {
             val parsed = parseUtteranceId(utteranceId)
             if (parsed != null && parsed.first != playbackGeneration) return
             prequeuedChunkIndex = -1
-            isSpeaking = false
+            if (isSpeaking && !reconnecting) {
+                reconnecting = true
+                pauseHandler.post {
+                    switchEngine(currentEnginePackage, regularVoiceName, lastSpeechRate) {
+                        reconnecting = false
+                        if (isSpeaking) {
+                            setPitch(lastPitch)
+                            activeInstance = tts
+                            speakCurrentChunk()
+                        }
+                    }
+                }
+            } else {
+                isSpeaking = false
+            }
         }
     }
 
