@@ -289,14 +289,83 @@ class TtsManager(private val appContext: Context) {
         initEngine(null)
     }
 
+    @Volatile private var playbackGeneration: Long = 0L
+    @Volatile private var prequeuedChunkIndex: Int = -1
+
+    private fun parseUtteranceId(utteranceId: String?): Pair<Long, Int>? {
+        if (utteranceId == null) return null
+        val sep = utteranceId.indexOf(':')
+        if (sep <= 0) return null
+        val gen = utteranceId.substring(0, sep).toLongOrNull() ?: return null
+        val idx = utteranceId.substring(sep + 1).toIntOrNull() ?: return null
+        return gen to idx
+    }
+
+    private fun pauseAfterChunk(index: Int): Long {
+        val isParagraphBoundary = chunkParagraphAfter.getOrNull(index) == true
+        return when {
+            isParagraphBoundary && paragraphPauseMs > 0 -> paragraphPauseMs
+            sentencePauseMs > 0 -> sentencePauseMs
+            else -> 0L
+        }
+    }
+
+    /** Unapred salje tacno JEDNU narednu recenicu u Android TTS red (QUEUE_ADD) da bi
+     * neuralni glas (npr. Mira) sintetisao sledecu recenicu dok trenutna jos traje -
+     * uklanja pauzu od ~0.8s izmedju recenica bez gomilanja memorije ili kesa. */
+    private fun maybePrequeueNext(gen: Long, afterIndex: Int) {
+        if (!isSpeaking || gen != playbackGeneration) return
+        if (combinedVoices.size >= 2) return
+        if (pauseAfterChunk(afterIndex) > 0L) return
+        val nextIndex = afterIndex + 1
+        if (nextIndex >= chunks.size || prequeuedChunkIndex == nextIndex) return
+        val speaker = activeInstance ?: tts ?: return
+        val params = android.os.Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume)
+        }
+        val res = speaker.speak(
+            pronunciationDictionary.apply(chunks[nextIndex]),
+            TextToSpeech.QUEUE_ADD,
+            params,
+            "$gen:$nextIndex"
+        )
+        if (res == TextToSpeech.SUCCESS) {
+            prequeuedChunkIndex = nextIndex
+        }
+    }
+
     private fun makeSharedListener(): UtteranceProgressListener = object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) {}
+        override fun onStart(utteranceId: String?) {
+            val (gen, idx) = parseUtteranceId(utteranceId) ?: return
+            if (gen != playbackGeneration || !isSpeaking) return
+            if (idx != currentChunkIndex) {
+                currentChunkIndex = idx
+                onPositionChanged?.invoke(chunkOffsets.getOrElse(idx) { 0 })
+            }
+            if (prequeuedChunkIndex == idx) {
+                prequeuedChunkIndex = -1
+            }
+            maybePrequeueNext(gen, idx)
+        }
+
         override fun onDone(utteranceId: String?) {
+            val parsed = parseUtteranceId(utteranceId)
+            if (parsed != null) {
+                val (gen, idx) = parsed
+                if (gen != playbackGeneration || !isSpeaking) return
+                if (prequeuedChunkIndex == idx + 1) {
+                    // Sledeca recenica je vec u redu i upravo krece - onStart ce preuzeti.
+                    return
+                }
+            }
             handleUtteranceDone()
         }
 
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String?) {
+            val parsed = parseUtteranceId(utteranceId)
+            if (parsed != null && parsed.first != playbackGeneration) return
+            prequeuedChunkIndex = -1
             isSpeaking = false
         }
     }
@@ -306,12 +375,7 @@ class TtsManager(private val appContext: Context) {
         currentChunkIndex++
         if (currentChunkIndex < chunks.size) {
             advanceCombinedVoiceIfNeeded()
-            val isParagraphBoundary = chunkParagraphAfter.getOrNull(finishedIndex) == true
-            val pauseMs = when {
-                isParagraphBoundary && paragraphPauseMs > 0 -> paragraphPauseMs
-                sentencePauseMs > 0 -> sentencePauseMs
-                else -> 0L
-            }
+            val pauseMs = pauseAfterChunk(finishedIndex)
             if (pauseMs > 0) {
                 val runnable = Runnable { speakCurrentChunk() }
                 pendingNextChunk = runnable
@@ -546,6 +610,8 @@ class TtsManager(private val appContext: Context) {
      * focusChangeListener-a (zbog PRAVOG prekida, npr. poziva) koristi false, da ne bi sam
      * sebe ponistio. */
     fun pause(userInitiated: Boolean = true) {
+        playbackGeneration++
+        prequeuedChunkIndex = -1
         cancelPendingChunk()
         tts?.stop()
         secondaryEngines.values.forEach { it.stop() }
@@ -556,6 +622,8 @@ class TtsManager(private val appContext: Context) {
 
     fun resume() {
         if (chunks.isEmpty()) return
+        playbackGeneration++
+        prequeuedChunkIndex = -1
         requestAudioFocus()
         isSpeaking = true
         BluetoothKeepAlive.start()
@@ -563,6 +631,8 @@ class TtsManager(private val appContext: Context) {
     }
 
     fun stop() {
+        playbackGeneration++
+        prequeuedChunkIndex = -1
         cancelPendingChunk()
         tts?.stop()
         secondaryEngines.values.forEach { it.stop() }
@@ -606,7 +676,10 @@ class TtsManager(private val appContext: Context) {
             onFinished?.invoke()
             return
         }
-        onPositionChanged?.invoke(chunkOffsets.getOrElse(currentChunkIndex) { 0 })
+        val gen = ++playbackGeneration
+        val idx = currentChunkIndex
+        prequeuedChunkIndex = -1
+        onPositionChanged?.invoke(chunkOffsets.getOrElse(idx) { 0 })
         val speaker = activeInstance ?: tts
         val params = android.os.Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume)
@@ -615,9 +688,11 @@ class TtsManager(private val appContext: Context) {
             pronunciationDictionary.apply(chunk),
             TextToSpeech.QUEUE_FLUSH,
             params,
-            UUID.randomUUID().toString()
+            "$gen:$idx"
         ) ?: TextToSpeech.ERROR
-        if (result == TextToSpeech.ERROR && !reconnecting) {
+        if (result == TextToSpeech.SUCCESS) {
+            maybePrequeueNext(gen, idx)
+        } else if (result == TextToSpeech.ERROR && !reconnecting) {
             reconnecting = true
             switchEngine(currentEnginePackage, regularVoiceName, lastSpeechRate) {
                 reconnecting = false
@@ -631,6 +706,8 @@ class TtsManager(private val appContext: Context) {
     }
 
     fun shutdown() {
+        playbackGeneration++
+        prequeuedChunkIndex = -1
         cancelPendingChunk()
         abandonAudioFocus()
         tts?.stop()
